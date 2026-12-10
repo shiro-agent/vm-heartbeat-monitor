@@ -1,0 +1,49 @@
+name: heartbeat-check
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Check heartbeat age
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          set -euo pipefail
+          git fetch origin heartbeat --depth=1 || { echo "no heartbeat branch yet"; exit 0; }
+          last=$(git log -1 --format=%ct origin/heartbeat)
+          now=$(date +%s)
+          age_min=$(( (now - last) / 60 ))
+          echo "heartbeat age: ${age_min} min"
+          open_issue=$(gh issue list --label heartbeat-down --state open --json number --jq '.[0].number // empty')
+          notify() {
+            if [ -n "${DISCORD_WEBHOOK_URL:-}" ]; then
+              curl -sf -H 'Content-Type: application/json' \
+                -d "{\"content\": \"$1\"}" "$DISCORD_WEBHOOK_URL" || true
+            fi
+          }
+          if [ "$age_min" -gt 45 ]; then
+            if [ -z "$open_issue" ]; then
+              gh label create heartbeat-down --color B60205 2>/dev/null || true
+              gh issue create --title "VM heartbeat lost (${age_min} min)" --label heartbeat-down \
+                --body "Last heartbeat was ${age_min} minutes ago. The VM or its hook layer may be stopped."
+              notify "⚠️ シロのVMハートビートが${age_min}分途絶えています。VMかフック層が止まっている可能性があります。"
+            fi
+            echo "heartbeat stale"
+            exit 1
+          fi
+          if [ -n "$open_issue" ]; then
+            gh issue close "$open_issue" --comment "Heartbeat recovered (age ${age_min} min)."
+            notify "✅ シロのVMハートビートが復旧しました。"
+          fi
+          echo "heartbeat ok"
